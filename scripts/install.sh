@@ -135,12 +135,20 @@ if [ "$MODE" = "--auto" ]; then
     if [ "$OLD_HEAD" != "$(git rev-parse HEAD)" ]; then
         docker compose restart monitor >/dev/null && echo "$(date '+%F %T') 已更新到 $(git rev-parse --short HEAD) 并重启"
     fi
+    # 自愈：X 偶尔临时拒绝请求，RSSHub 会把凭证标记为无效、直到重启都不再用它。
+    # 最近 15 分钟出现 "No valid Twitter token" 就重启 RSSHub，最多每 6 小时一次（凭证真失效时不反复打扰 X）。
+    HEAL="$APP_DIR/data/rsshub-heal.stamp"
+    if docker compose logs --since 15m rsshub 2>/dev/null | grep -q "No valid Twitter token" \
+        && { [ ! -f "$HEAL" ] || [ -n "$(find "$HEAL" -mmin +360)" ]; }; then
+        touch "$HEAL"
+        docker compose restart rsshub >/dev/null && echo "$(date '+%F %T') RSSHub 报凭证无效，已重启 RSSHub 重试"
+    fi
     exit 0
 fi
 
 docker compose pull -q
-# 凭证或设置变了要重建容器才会生效
-if [ "$changed" = 1 ]; then docker compose up -d --force-recreate --remove-orphans; else docker compose up -d --remove-orphans; fi
+# 凭证或设置变了要重建容器才会生效；手动同步时也重启 RSSHub，让它重新启用凭证
+if [ "$changed" = 1 ]; then docker compose up -d --force-recreate --remove-orphans; else docker compose up -d --remove-orphans && docker compose restart rsshub; fi
 
 cat > /etc/cron.d/tweetpilot <<CRON
 */15 * * * * root bash $APP_DIR/scripts/install.sh --auto >> $APP_DIR/data/update.log 2>&1

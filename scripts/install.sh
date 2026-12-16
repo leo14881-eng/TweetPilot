@@ -138,7 +138,10 @@ if [ "$MODE" = "--auto" ]; then
     # 自愈：X 偶尔临时拒绝请求，RSSHub 会把凭证标记为无效、直到重启都不再用它。
     # 最近 15 分钟出现 "No valid Twitter token" 就重启 RSSHub，最多每 6 小时一次（凭证真失效时不反复打扰 X）。
     HEAL="$APP_DIR/data/rsshub-heal.stamp"
-    if docker compose logs --since 15m rsshub 2>/dev/null | grep -q "No valid Twitter token" \
+    # 用 grep -c 读完全部日志再计数：grep -q 匹配后提前退出，日志多时上游会被 SIGPIPE 杀掉，
+    # 在 pipefail 下整条管道就算失败，导致明明有报错却判成没有。
+    bad_tokens=$(docker compose logs --since 15m rsshub 2>/dev/null | grep -c "No valid Twitter token" || true)
+    if [ "${bad_tokens:-0}" -gt 0 ] \
         && { [ ! -f "$HEAL" ] || [ -n "$(find "$HEAL" -mmin +360)" ]; }; then
         touch "$HEAL"
         docker compose restart rsshub >/dev/null && echo "$(date '+%F %T') RSSHub 报凭证无效，已重启 RSSHub 重试"

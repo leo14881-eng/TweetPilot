@@ -168,9 +168,11 @@ def parse_date(s):
         except ValueError:
             continue
     try:
-        return datetime.fromisoformat(s.strip().replace("Z", "+00:00"))
+        dt = datetime.fromisoformat(s.strip().replace("Z", "+00:00"))
     except Exception:
         return None
+    # 没写时区的按 UTC 算，避免和带时区的 now 相减时报 TypeError
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
 
 
 def sources():
@@ -185,8 +187,17 @@ def is_quick(source):
     return source.startswith("X @")
 
 
+def seen_key(it):
+    return "news:" + it["source"]
+
+
 def fetch_new(db):
-    """New items from all sources (first sight of a source = remember silently)."""
+    """New items from all sources (first sight of a source = remember silently).
+
+    Items returned here are NOT marked seen yet: poll() marks them only after ChatGPT has looked
+    at them (and pushes went out), so a failed editor call or push is retried next round.
+    Items that are skipped here (old, empty, first sight of a source) are marked seen at once.
+    """
     fresh = []
     now = datetime.now(timezone.utc)
     for name, url in sources():
@@ -198,12 +209,18 @@ def fetch_new(db):
         key = "news:" + name
         first = not m.account_initialized(db, key)
         for it in items:
-            if m.is_seen(db, it["id"]):
-                continue
-            m.mark_seen(db, it["id"], key)
-            too_old = it["pub_dt"] and (now - it["pub_dt"]).total_seconds() > m.MAX_AGE_MINUTES * 60
-            if not first and not too_old and (it["title"] or it["text"]):
-                fresh.append(it)
+            try:
+                if m.is_seen(db, it["id"]):
+                    continue
+                pub = it["pub_dt"]
+                too_old = bool(pub) and (now - pub).total_seconds() > m.MAX_AGE_MINUTES * 60
+                if not first and not too_old and (it["title"] or it["text"]):
+                    fresh.append(it)
+                else:
+                    m.mark_seen(db, it["id"], key)
+            except Exception as e:  # 单条有问题只跳过这一条，不影响整轮
+                log.warning("news item from %s skipped: %s", name, e)
+                m.mark_seen(db, it["id"], key)
         if first:
             m.set_initialized(db, key)
             log.info("news source %s initialized with %d items", name, len(items))
@@ -276,6 +293,9 @@ def enabled():
     return NEWS_ENABLED and bool(m.OPENAI_API_KEY)
 
 
+MAX_EDITOR_FAILURES = 5  # 同一条消息连续这么多轮筛选失败后放弃（没有发布时间、不会自然过期的消息）
+
+
 def poll(db, state):
     if not enabled() or time.time() - state.get("news_last", 0) < NEWS_POLL_SECONDS:
         return
@@ -285,8 +305,10 @@ def poll(db, state):
     waiting = [w for w in watched(db) if w["id"] not in {n["id"] for n in new}]
     # 没有新消息时，只有在有新的可靠来源报道时才需要重新核实观察中的快讯
     if not new:
-        daily_digest(db)
+        daily_digest(db, state)
         return
+    new_ids = {n["id"] for n in new}
+    failures = state.setdefault("news_editor_failures", {})
     candidates = new + waiting
     for start in range(0, len(candidates), 40):   # keep each ChatGPT call small
         batch = candidates[start:start + 40]
@@ -294,22 +316,41 @@ def poll(db, state):
             picked, watch = pick_important(db, batch)
         except Exception as e:
             log.warning("news editor failed: %s", e)
+            # 不标已读：下一轮重新筛选；屡次失败的放弃，避免无限重试
+            for it in batch:
+                if it["id"] in new_ids:
+                    failures[it["id"]] = failures.get(it["id"], 0) + 1
+                    if failures[it["id"]] >= MAX_EDITOR_FAILURES:
+                        log.warning("news item %s dropped after %d failed editor calls", it["id"], failures.pop(it["id"]))
+                        m.mark_seen(db, it["id"], seen_key(it))
             continue
         log.info("news: %d candidates, %d picked, %d watching", len(batch), len(picked), len(watch))
         for it in watch:
             db.execute("INSERT OR IGNORE INTO news_watch VALUES (?,?,?)", (it["id"], time.time(), _dump(it)))
+        unsent = set()
         for it, p in picked:
-            db.execute("DELETE FROM news_watch WHERE id = ?", (it["id"],))
             if m.send_telegram(build_news_message(it, p)):
+                db.execute("DELETE FROM news_watch WHERE id = ?", (it["id"],))
                 db.execute("INSERT INTO news_pushed VALUES (?,?,?,?,?)",
                            (time.time(), p.get("title", ""), p.get("summary", ""), it["source"], it["link"]))
+            else:
+                # 推送失败：不删观察、不标已读，下一轮重新筛选再推（过期后自然放弃）
+                unsent.add(it["id"])
+                log.warning("news push failed, will retry: %s", it["id"])
+        for it in batch:
+            if it["id"] in new_ids and it["id"] not in unsent:
+                failures.pop(it["id"], None)
+                m.mark_seen(db, it["id"], seen_key(it))
         db.commit()
-    daily_digest(db)
+    daily_digest(db, state)
 
 
-def daily_digest(db):
+def daily_digest(db, state=None):
+    """Push the daily digest once a day. The day is recorded only after the message went out,
+    so a failed send is retried next round (the ChatGPT summary is kept in state, not regenerated)."""
     if DAILY_DIGEST_HOUR < 0:
         return
+    state = state if state is not None else {}
     now = datetime.now(m.VN_TZ)
     today = now.strftime("%Y-%m-%d")
     if now.hour < DAILY_DIGEST_HOUR:
@@ -317,16 +358,25 @@ def daily_digest(db):
     row = db.execute("SELECT v FROM meta WHERE k='digest_day'").fetchone()
     if row and row[0] == today:
         return
+    cached = state.get("digest_msg")
+    if cached and cached[0] == today:
+        msg = cached[1]
+    else:
+        rows = list(reversed(recent_pushed(db, hours=24, limit=80)))
+        if not rows:
+            msg = "🗞 过去 24 小时没有重大经济、科技或加密新闻。"
+        else:
+            text = "\n".join(f"{datetime.fromtimestamp(r[0], m.VN_TZ).strftime('%m-%d %H:%M')} {r[1]}：{r[2]}" for r in rows)
+            try:
+                digest = chat(DIGEST_PROMPT, text)
+            except Exception as e:
+                log.warning("digest failed: %s", e)
+                digest = "\n".join(f"• {r[1]}" for r in rows)
+            msg = "🗞 <b>过去 24 小时要闻汇总</b>\n\n" + html.escape(digest.strip())
+        state["digest_msg"] = (today, msg)
+    if not m.send_telegram(msg):
+        log.warning("digest push failed, will retry")
+        return
+    state.pop("digest_msg", None)
     db.execute("INSERT OR REPLACE INTO meta VALUES ('digest_day', ?)", (today,))
     db.commit()
-    rows = list(reversed(recent_pushed(db, hours=24, limit=80)))
-    if not rows:
-        m.send_telegram("🗞 过去 24 小时没有重大经济、科技或加密新闻。")
-        return
-    text = "\n".join(f"{datetime.fromtimestamp(r[0], m.VN_TZ).strftime('%m-%d %H:%M')} {r[1]}：{r[2]}" for r in rows)
-    try:
-        digest = chat(DIGEST_PROMPT, text)
-    except Exception as e:
-        log.warning("digest failed: %s", e)
-        digest = "\n".join(f"• {r[1]}" for r in rows)
-    m.send_telegram("🗞 <b>过去 24 小时要闻汇总</b>\n\n" + html.escape(digest.strip()))

@@ -31,6 +31,8 @@ TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
 DB_PATH = os.environ.get("DB_PATH", "/data/state.db")
 ALERT_AFTER_FAIL_MINUTES = int(os.environ.get("ALERT_AFTER_FAIL_MINUTES", "30"))
+# 单个账号连续读不到这么久（其他账号正常）也告警
+ACCOUNT_ALERT_HOURS = float(os.environ.get("ACCOUNT_ALERT_HOURS", "6"))
 DRY_RUN = os.environ.get("DRY_RUN", "0") == "1"
 
 VN_TZ = timezone(timedelta(hours=7))
@@ -274,15 +276,58 @@ def build_message(account, item, zh):
 
 # ---------- main loop ----------
 
+def give_up_push(db, state, account, it, reason):
+    """Mark a tweet as handled without pushing it. If pushing it had failed before, say so once."""
+    mark_seen(db, it["id"], account)
+    state.setdefault("zh_cache", {}).pop(it["id"], None)
+    failed = state.setdefault("push_failed", {}).pop(it["id"], None)
+    if failed:
+        log.error("gave up pushing %s %s after %d failed attempts (%s)", account, it["id"], failed, reason)
+        send_telegram(f"⚠️ @{html.escape(account)} 的一条推文推送一直失败（{failed} 次），已放弃：\n"
+                      f'<a href="{html.escape(it["link"])}">打开原帖</a>')
+    else:
+        log.info("skipped %s %s (%s)", account, it["id"], reason)
+
+
+def cached_translation(state, it):
+    """Translate once per tweet: a push that keeps failing must not re-translate (maybe via paid ChatGPT) every minute."""
+    cache = state.setdefault("zh_cache", {})
+    if it["id"] in cache:
+        return cache[it["id"]]
+    zh = translate_zh(it["text"])
+    if zh:
+        if len(cache) > 500:
+            cache.clear()
+        cache[it["id"]] = zh
+    return zh
+
+
+def check_account_alerts(state, account, ok, now):
+    """Alert when one account keeps failing while others work (the all-accounts case is handled in poll_once)."""
+    since = state.setdefault("acct_fail_since", {})
+    alerted = state.setdefault("acct_alerted", set())
+    if ok:
+        since.pop(account, None)
+        if account in alerted and send_telegram(f"✅ @{html.escape(account)} 已恢复，能读到推文了。"):
+            alerted.discard(account)
+        return
+    since.setdefault(account, now)
+
+
 def poll_once(db, state):
     any_ok = False
+    now = time.time()
+    failed_accounts = []
     for account in ACCOUNTS:
         try:
             items = parse_feed(http_get(feed_url(account)))
         except Exception as e:
             log.warning("fetch %s failed: %s", account, e)
+            check_account_alerts(state, account, False, now)
+            failed_accounts.append(account)
             continue
         any_ok = True
+        check_account_alerts(state, account, True, now)
         state["fetches"] = state.get("fetches", 0) + 1
         if state["fetches"] % 30 == 1:
             log.info("fetched %s: %d items", account, len(items))
@@ -296,23 +341,39 @@ def poll_once(db, state):
         for it in sorted(items, key=lambda x: int(x["id"])):
             if is_seen(db, it["id"]):
                 continue
-            if (not INCLUDE_RETWEETS and is_retweet(it)) or age_minutes(it) > MAX_AGE_MINUTES:
-                mark_seen(db, it["id"], account)  # retweet or old tweet: skip silently
-                log.info("skipped %s %s (%s)", account, it["id"], "retweet" if is_retweet(it) else "old")
+            if not INCLUDE_RETWEETS and is_retweet(it):
+                give_up_push(db, state, account, it, "retweet")
                 continue
-            msg = build_message(account, it, translate_zh(it["text"]))
+            if age_minutes(it) > MAX_AGE_MINUTES:
+                give_up_push(db, state, account, it, "old")
+                continue
+            msg = build_message(account, it, cached_translation(state, it))
             if send_telegram(msg):
                 mark_seen(db, it["id"], account)
+                state["zh_cache"].pop(it["id"], None)
+                state.setdefault("push_failed", {}).pop(it["id"], None)
                 log.info("pushed %s %s", account, it["id"])
+            else:
+                failed = state.setdefault("push_failed", {})
+                failed[it["id"]] = failed.get(it["id"], 0) + 1
 
-    now = time.time()
     if any_ok:
         if state.get("alerted"):
-            send_telegram("✅ 推特监听已恢复正常。")
-        state.update(last_ok=now, alerted=False)
+            # 恢复通知发出去了才清除告警状态，没发出去下一轮再发
+            if send_telegram("✅ 推特监听已恢复正常。"):
+                state["alerted"] = False
+        state["last_ok"] = now
+        # 其他账号正常、个别账号持续读不到：单独告警（只在发送成功后记为已告警）
+        for account in failed_accounts:
+            since = state["acct_fail_since"].get(account, now)
+            if account not in state["acct_alerted"] and now - since > ACCOUNT_ALERT_HOURS * 3600:
+                hours = (now - since) / 3600
+                if send_telegram(f"⚠️ @{html.escape(account)} 已经 {hours:.0f} 小时读不到推文（其他账号正常），"
+                                 f"可能是账号改名、被封或设为私密，请检查。"):
+                    state["acct_alerted"].add(account)
     elif not state.get("alerted") and now - state["last_ok"] > ALERT_AFTER_FAIL_MINUTES * 60:
-        send_telegram(f"⚠️ 推特监听已经 {ALERT_AFTER_FAIL_MINUTES} 分钟读不到推文，可能是 X 小号登录过期或被限制，需要更新 auth_token。")
-        state["alerted"] = True
+        if send_telegram(f"⚠️ 推特监听已经 {ALERT_AFTER_FAIL_MINUTES} 分钟读不到推文，可能是 X 小号登录过期或被限制，需要更新 auth_token。"):
+            state["alerted"] = True
 
 
 def main():
